@@ -187,24 +187,14 @@ export class SerpApiClient {
     adults: number;
     deepSearch?: boolean;
   }): Promise<ExactSearchResult> {
-    assertAirportCount(args.arrivalIds, "arrival");
-    const result = await this.request<FlightsResponse>({
-      engine: "google_flights",
-      type: 2,
-      departure_id: args.departureId,
-      arrival_id: args.arrivalIds.join(","),
-      outbound_date: args.date,
-      travel_class: TRAVEL_CLASS[args.cabin],
+    return this.searchOneWayBatches({
+      departureIds: [args.departureId],
+      arrivalIds: args.arrivalIds,
+      date: args.date,
+      cabin: args.cabin,
       currency: args.currency,
       adults: args.adults,
-      show_hidden: true,
-      gl: config.serpApiGl,
-      hl: config.serpApiHl,
     });
-    return {
-      itineraries: normalizeFlightGroups(result, args.currency),
-      priceInsights: result.price_insights ?? null,
-    };
   }
 
   async searchOneWayFromMany(args: {
@@ -216,23 +206,65 @@ export class SerpApiClient {
     adults: number;
     deepSearch?: boolean;
   }): Promise<ExactSearchResult> {
-    assertAirportCount(args.departureIds, "departure");
-    const result = await this.request<FlightsResponse>({
-      engine: "google_flights",
-      type: 2,
-      departure_id: args.departureIds.join(","),
-      arrival_id: args.arrivalId,
-      outbound_date: args.date,
-      travel_class: TRAVEL_CLASS[args.cabin],
+    return this.searchOneWayBatches({
+      departureIds: args.departureIds,
+      arrivalIds: [args.arrivalId],
+      date: args.date,
+      cabin: args.cabin,
       currency: args.currency,
       adults: args.adults,
-      show_hidden: true,
-      gl: config.serpApiGl,
-      hl: config.serpApiHl,
     });
+  }
+
+  private async searchOneWayBatches(args: {
+    departureIds: string[];
+    arrivalIds: string[];
+    date: string;
+    cabin: Cabin;
+    currency: string;
+    adults: number;
+  }): Promise<ExactSearchResult> {
+    if (!args.departureIds.length || !args.arrivalIds.length) {
+      return { itineraries: [], priceInsights: null };
+    }
+
+    const departureBatches = chunkAirportIds(args.departureIds);
+    const arrivalBatches = chunkAirportIds(args.arrivalIds);
+    const itineraries: ProviderItinerary[] = [];
+    let priceInsights: FlightsResponse["price_insights"] | null = null;
+
+    // Keep batching sequential inside one logical scan. The search engine already
+    // runs several dates concurrently, so this avoids multiplying concurrency
+    // when a profile contains more than Google's seven-airport UI limit.
+    for (const departureIds of departureBatches) {
+      for (const arrivalIds of arrivalBatches) {
+        try {
+          const result = await this.request<FlightsResponse>({
+            engine: "google_flights",
+            type: 2,
+            departure_id: departureIds.join(","),
+            arrival_id: arrivalIds.join(","),
+            outbound_date: args.date,
+            travel_class: TRAVEL_CLASS[args.cabin],
+            currency: args.currency,
+            adults: args.adults,
+            sort_by: 2,
+            show_hidden: true,
+            gl: config.serpApiGl,
+            hl: config.serpApiHl,
+          });
+          itineraries.push(...normalizeFlightGroups(result, args.currency));
+          priceInsights ??= result.price_insights ?? null;
+        } catch (error) {
+          if (isNoFlightsResult(error)) continue;
+          throw error;
+        }
+      }
+    }
+
     return {
-      itineraries: normalizeFlightGroups(result, args.currency),
-      priceInsights: result.price_insights ?? null,
+      itineraries: dedupeProviderItineraries(itineraries),
+      priceInsights,
     };
   }
 
@@ -332,15 +364,37 @@ export class SerpApiClient {
   }
 }
 
-function assertAirportCount(ids: string[], direction: "arrival" | "departure"): void {
-  if (ids.length === 0) {
-    throw new Error(`Google Flights ${direction} airport list cannot be empty.`);
+function chunkAirportIds(ids: string[]): string[][] {
+  const normalized = [...new Set(ids.map((id) => id.trim().toUpperCase()).filter(Boolean))];
+  const batches: string[][] = [];
+  for (let index = 0; index < normalized.length; index += GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT) {
+    batches.push(normalized.slice(index, index + GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT));
   }
-  if (ids.length > GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT) {
-    throw new Error(
-      `Google Flights supports at most ${GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT} ${direction} airports per search; received ${ids.length}.`,
-    );
+  return batches;
+}
+
+function isNoFlightsResult(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.message.toLowerCase().includes("google flights hasn't returned any results")
+  );
+}
+
+function dedupeProviderItineraries(itineraries: ProviderItinerary[]): ProviderItinerary[] {
+  const best = new Map<string, ProviderItinerary>();
+  for (const itinerary of itineraries) {
+    const first = itinerary.segments.at(0);
+    const last = itinerary.segments.at(-1);
+    const key = [
+      first?.from ?? "",
+      last?.to ?? "",
+      itinerary.price,
+      itinerary.airlines.join("+"),
+      itinerary.totalDurationMinutes ?? "",
+    ].join("|");
+    if (!best.has(key)) best.set(key, itinerary);
   }
+  return [...best.values()].sort((a, b) => a.price - b.price);
 }
 
 function normalizeFlightGroups(
