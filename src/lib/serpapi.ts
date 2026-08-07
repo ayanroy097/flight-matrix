@@ -15,6 +15,7 @@ import type {
 import { monthBounds } from "./date";
 
 const ENDPOINT = "https://serpapi.com/search.json";
+const GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT = 7;
 
 const TRAVEL_CLASS: Record<Cabin, number> = {
   economy: 1,
@@ -91,11 +92,39 @@ export class SerpApiClient {
     }
     url.searchParams.set("api_key", requireSerpApiKey());
 
-    const response = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(90_000),
-    });
-    this.networkRequests += 1;
+    const requestNumber = ++this.networkRequests;
+    const startedAt = Date.now();
+    const label = [
+      String(params.engine ?? "request"),
+      params.type == null ? null : `type=${String(params.type)}`,
+      params.outbound_date == null ? null : `out=${String(params.outbound_date)}`,
+      params.return_date == null ? null : `return=${String(params.return_date)}`,
+      params.travel_class == null ? null : `class=${String(params.travel_class)}`,
+      params.departure_id == null ? null : `from=${String(params.departure_id)}`,
+      params.arrival_id == null ? null : `to=${String(params.arrival_id)}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    console.info(`[serpapi] -> #${requestNumber} ${label}`);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(45_000),
+      });
+    } catch (error) {
+      console.error(
+        `[serpapi] !! #${requestNumber} failed after ${Date.now() - startedAt}ms: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      throw error;
+    }
+
+    console.info(
+      `[serpapi] <- #${requestNumber} status=${response.status} ${Date.now() - startedAt}ms`,
+    );
 
     if (!response.ok) {
       throw new Error(`SerpApi ${response.status}: ${await response.text()}`);
@@ -158,6 +187,7 @@ export class SerpApiClient {
     adults: number;
     deepSearch?: boolean;
   }): Promise<ExactSearchResult> {
+    assertAirportCount(args.arrivalIds, "arrival");
     const result = await this.request<FlightsResponse>({
       engine: "google_flights",
       type: 2,
@@ -167,7 +197,6 @@ export class SerpApiClient {
       travel_class: TRAVEL_CLASS[args.cabin],
       currency: args.currency,
       adults: args.adults,
-      deep_search: Boolean(args.deepSearch),
       show_hidden: true,
       gl: config.serpApiGl,
       hl: config.serpApiHl,
@@ -187,6 +216,7 @@ export class SerpApiClient {
     adults: number;
     deepSearch?: boolean;
   }): Promise<ExactSearchResult> {
+    assertAirportCount(args.departureIds, "departure");
     const result = await this.request<FlightsResponse>({
       engine: "google_flights",
       type: 2,
@@ -196,7 +226,6 @@ export class SerpApiClient {
       travel_class: TRAVEL_CLASS[args.cabin],
       currency: args.currency,
       adults: args.adults,
-      deep_search: Boolean(args.deepSearch),
       show_hidden: true,
       gl: config.serpApiGl,
       hl: config.serpApiHl,
@@ -278,7 +307,6 @@ export class SerpApiClient {
       travel_class: TRAVEL_CLASS[args.cabin],
       currency: args.currency,
       adults: args.adults,
-      deep_search: Boolean(args.deepSearch),
       show_hidden: true,
       gl: config.serpApiGl,
       hl: config.serpApiHl,
@@ -301,6 +329,17 @@ export class SerpApiClient {
     }
 
     return complete.sort((a, b) => a.price - b.price);
+  }
+}
+
+function assertAirportCount(ids: string[], direction: "arrival" | "departure"): void {
+  if (ids.length === 0) {
+    throw new Error(`Google Flights ${direction} airport list cannot be empty.`);
+  }
+  if (ids.length > GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT) {
+    throw new Error(
+      `Google Flights supports at most ${GOOGLE_FLIGHTS_MULTI_AIRPORT_LIMIT} ${direction} airports per search; received ${ids.length}.`,
+    );
   }
 }
 
