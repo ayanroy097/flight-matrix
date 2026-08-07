@@ -1,0 +1,24 @@
+name: Trigger daily fare refresh
+
+on:
+  schedule:
+    - cron: "30 2 * * *" # 08:00 Asia/Kolkata
+  workflow_dispatch:
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call deployed tracker
+        env:
+          TRACKER_URL: ${{ secrets.TRACKER_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$TRACKER_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Tracker deployment is not configured yet; skipping scheduled refresh."
+            exit 0
+          fi
+          curl --fail-with-body --retry 2 \
+            -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "$TRACKER_URL/api/cron"
